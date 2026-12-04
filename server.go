@@ -195,6 +195,18 @@ func (s *Server) handle(
 	// Register the Store
 	err = s.registerStore(channel, storeLimit, st)
 	if err != nil {
+		// The connection has been upgraded, so tell the client why it is
+		// refused and close it.
+		reason := "server is closing"
+		if errors.Is(err, ErrStoreLimitExceeded) {
+			reason = "channel connection limit exceeded"
+		}
+		conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseTryAgainLater, reason),
+			time.Now().Add(s.writeWait),
+		)
+		conn.Close()
 		return err
 	}
 
@@ -244,7 +256,7 @@ func (s *Server) registerStore(channel string, storeLimit int64, st *Store) erro
 	storeMap := s.m[channel]
 
 	// Limit number of stores for each channel to the storeLimit limit (if any)
-	if storeLimit > 0 && int64(len(storeMap)) > storeLimit {
+	if storeLimit > 0 && int64(len(storeMap)) >= storeLimit {
 		return ErrStoreLimitExceeded
 	}
 

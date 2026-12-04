@@ -17,6 +17,10 @@ import (
 // rejected with HTTP 401. Match with errors.Is.
 var ErrUnauthorized = errors.New("websocket dial unauthorized")
 
+// ErrNotConnected is returned by a read or a write on a client that has no
+// connection, because its first connection attempt failed.
+var ErrNotConnected = errors.New("websocket client is not connected")
+
 // DialError wraps a websocket dial failure together with the HTTP status
 // code from the response (0 if no response was received) and the optional
 // X-Reject-Reason header set by the sync server to classify auth failures
@@ -68,8 +72,13 @@ type Client struct {
 	path     string
 	id       string
 
-	conn                  *websocket.Conn
-	Dialer                *websocket.Dialer
+	conn *websocket.Conn
+
+	// Dialer is the dialer that the client uses. A new client has its own
+	// copy of websocket.DefaultDialer, so changes to it affect only this
+	// client.
+	Dialer *websocket.Dialer
+
 	isFirstConnectionDone bool
 }
 
@@ -133,7 +142,7 @@ func NewClientWithHeader(
 		id:       id,
 
 		conn:                  nil,
-		Dialer:                websocket.DefaultDialer,
+		Dialer:                newDialer(websocket.DefaultDialer),
 		isFirstConnectionDone: false,
 	}
 
@@ -214,10 +223,28 @@ func PubWithHeader(
 	return c.conn.Close()
 }
 
+// newDialer returns a copy of d with its own TLS configuration, so that a
+// change to the copy does not affect d.
+func newDialer(d *websocket.Dialer) *websocket.Dialer {
+	copied := *d
+	if d.TLSClientConfig != nil {
+		copied.TLSClientConfig = d.TLSClientConfig.Clone()
+	}
+	return &copied
+}
+
 // AllowInsecureConnections allows the client to make insecure connections
 // (i.e. to servers with self-signed certificates).
+// It changes only this client's dialer. If the client's Dialer is
+// websocket.DefaultDialer, the client is first given its own copy of it.
 func (c *Client) AllowInsecureConnections() {
-	c.Dialer.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	if c.Dialer == nil || c.Dialer == websocket.DefaultDialer {
+		c.Dialer = newDialer(websocket.DefaultDialer)
+	}
+	if c.Dialer.TLSClientConfig == nil {
+		c.Dialer.TLSClientConfig = &tls.Config{}
+	}
+	c.Dialer.TLSClientConfig.InsecureSkipVerify = true
 }
 
 // ReadMessage reads messageType int and p []byte from the websocket connection.
@@ -225,6 +252,9 @@ func (c *Client) ReadMessage() (messageType int, p []byte, err error) {
 	c.readLock.Lock()
 	defer c.readLock.Unlock()
 
+	if c.conn == nil {
+		return 0, nil, ErrNotConnected
+	}
 	return c.conn.ReadMessage()
 }
 
@@ -233,6 +263,9 @@ func (c *Client) WriteMessage(messageType int, data []byte) (err error) {
 	c.writeLock.Lock()
 	defer c.writeLock.Unlock()
 
+	if c.conn == nil {
+		return ErrNotConnected
+	}
 	c.conn.SetWriteDeadline(time.Now().Add(c.WriteWait))
 	return c.conn.WriteMessage(messageType, data)
 }
@@ -247,6 +280,9 @@ func (c *Client) WriteMessageSlice(dataSlice [][]byte) (err error) {
 	c.writeLock.Lock()
 	defer c.writeLock.Unlock()
 
+	if c.conn == nil {
+		return ErrNotConnected
+	}
 	c.conn.SetWriteDeadline(time.Now().Add(c.WriteWait))
 	w, err := c.conn.NextWriter(websocket.TextMessage)
 	if err != nil {
@@ -272,6 +308,9 @@ func (c *Client) WriteJSON(v interface{}) (err error) {
 	c.writeLock.Lock()
 	defer c.writeLock.Unlock()
 
+	if c.conn == nil {
+		return ErrNotConnected
+	}
 	c.conn.SetWriteDeadline(time.Now().Add(c.WriteWait))
 	return c.conn.WriteJSON(v)
 }

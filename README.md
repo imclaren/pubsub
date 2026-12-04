@@ -122,10 +122,8 @@ for {
 }
 ```
 
-This program was run as a Go example against the library and printed
-`hello`. It is not kept in the repository as `example_test.go`, because
-`TestClient` leaves goroutines running after it ends, and they make any test
-that runs after it fail (see [Testing](#testing)).
+The program is kept in the repository as the Go example in
+`example_test.go`, which `go test` runs and checks.
 
 ### The server
 
@@ -155,7 +153,10 @@ when its connection closes.
 - The `WithHeaderAndLimits` variants, such as
   `HandlePubSubWithHeaderAndLimits`, also take two limits. `storeLimit` caps
   the number of connections to the channel, and the handler returns
-  `ErrStoreLimitExceeded` when the channel is full. `broadcastLimit` is the
+  `ErrStoreLimitExceeded` when the channel is full. A limit of 2 admits 2
+  connections. The handler has already upgraded a refused connection, so
+  it sends the client the close code 1013 (try again later) and closes the
+  connection. `broadcastLimit` is the
   shortest interval allowed between two messages that a connection
   publishes. A connection that publishes sooner receives the close message
   `BroadcastLimitExceededCloseMessage` and is disconnected. Zero means no
@@ -182,12 +183,18 @@ bearer token variant sends an `Authorization: Bearer` header.
   message, send a close message, wait for `CloseGracePeriod` and
   disconnect.
 - `AllowInsecureConnections` makes the client accept a server whose TLS
-  certificate cannot be verified, such as one that is self-signed.
+  certificate cannot be verified, such as one that is self-signed. It
+  changes only that client's dialer.
 
 The client's exported fields `WriteWait`, `PongWait`, `PingPeriod`,
 `MaxMessageSize` and `CloseGracePeriod` have the same defaults as the
 server, and a `CloseGracePeriod` of 100 ms. `Dialer` is the
-`websocket.Dialer` that the client uses.
+`websocket.Dialer` that the client uses. Each new client has its own copy
+of gorilla's `websocket.DefaultDialer`, so a change to one client's
+`Dialer` does not affect other clients. A caller may replace it.
+
+A write or a read on a client whose first connection attempt failed
+returns `ErrNotConnected`.
 
 When a connection is refused, the error is a `*DialError`, which holds the
 HTTP status code (or 0 if no response arrived) and the value of the
@@ -201,18 +208,11 @@ Run every test with the following command.
 
     go test ./...
 
-`TestClient` starts a server at `localhost:8003`, so it fails if another
-program uses that port.
+The tests start their servers on free ports chosen by the system. The
+following commands also pass.
 
-The following commands are known to fail, because of faults in the tests,
-not in the library.
-
-- `go test -race ./...` fails. Under the race detector, the goroutines that
-  `TestClient` starts call `t.Fatal` after the test has ended, and the test
-  binary panics. Any test or example added after `TestClient` makes plain
-  `go test` fail in the same way.
-- `go vet ./...` reports six calls to `t.Fatal` and `t.Fatalf` from
-  goroutines other than the test's own.
+    go test -race ./...
+    go vet ./...
 
 ## Limitations
 
@@ -226,22 +226,6 @@ not in the library.
   channel, including its sender.
 - **Every message is passed on as a text message.** A binary message
   arrives at subscribers as a text message with the same bytes.
-- **`storeLimit` admits one connection too many.** The handler checks the
-  number of connections before it adds the new one, and refuses only when
-  the number already exceeds the limit. A limit of 2 therefore admits 3
-  connections.
-- **A refused connection is left open.** When `storeLimit` refuses a
-  connection, the handler has already upgraded it to a websocket, and the
-  library does not close it.
-- **`AllowInsecureConnections` affects the whole process.** A new client's
-  `Dialer` is gorilla's shared `websocket.DefaultDialer`. The method
-  therefore turns off certificate checks for every client in the process
-  that uses that dialer, including those of other libraries. To limit the
-  change to one client, give it its own `Dialer` first.
-- **A write after a failed first connection panics.** Writes on a new
-  client wait until its first connection attempt ends. If that attempt
-  fails, the client has no connection, and a later write dereferences a nil
-  connection and panics.
 - **Each call to `Pub` takes at least `CloseGracePeriod`.** It waits for
   that period, 100 ms by default, after it sends the close message.
 - **Cross-origin browser connections are refused.** The server uses

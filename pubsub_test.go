@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -115,6 +116,10 @@ func TestConnectGenericFailure(t *testing.T) {
 	}
 }
 
+// TestClient runs a server with a subscriber, a publisher that stays
+// connected and publishers that connect for one message each. Goroutines
+// report failures through errCh, and every goroutine ends before the test
+// returns, so no goroutine calls t after the test has ended.
 func TestClient(t *testing.T) {
 	parentCtx, parentCancel := context.WithCancel(context.Background())
 	defer parentCancel()
@@ -123,98 +128,109 @@ func TestClient(t *testing.T) {
 	pubSubAuthToken := "abc"
 	pubAuthToken := "abc123"
 	subAuthToken := "abc123456"
-	wsHost := "localhost:8003"
 	isSecure := false
 	wsPath := "/ws"
 	id := "1"
+
+	// errCh receives the first failures of the goroutines. A send never
+	// blocks, so a goroutine never waits on a test that has ended.
+	errCh := make(chan error, 16)
+	report := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
 
 	// Create mux router
 	r := mux.NewRouter().StrictSlash(true)
 
 	// Start websockets server with integer channels
 	s := NewServer(parentCtx)
+	var wg sync.WaitGroup
 	r.HandleFunc(fmt.Sprintf("%s/{id:[0-9]+}", wsPath), func(w http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		id, ok := vars["id"]
-		if !ok {
-			t.Fatalf("no websockets id")
-		}
+		wg.Add(1)
+		defer wg.Done()
+
+		id := mux.Vars(r)["id"]
 
 		// Auth
+		var err error
 		bearerToken := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		switch bearerToken {
 		case pubSubAuthToken:
-			err := s.HandlePubSub(id, w, r)
-			if err != nil {
-				fmt.Println(err.Error())
-				t.Fatalf("websockets error: %s", err.Error())
-			}
+			err = s.HandlePubSub(id, w, r)
 		case pubAuthToken:
-			err := s.HandlePub(id, w, r)
-			if err != nil {
-				fmt.Println(err.Error())
-				t.Fatalf("websockets error: %s", err.Error())
-			}
+			err = s.HandlePub(id, w, r)
 		case subAuthToken:
-			err := s.HandleSub(id, w, r)
-			if err != nil {
-				fmt.Println(err.Error())
-				t.Fatalf("websockets error: %s", err.Error())
-			}
+			err = s.HandleSub(id, w, r)
 		default:
-			t.Fatalf("auth failure: (actual: %s)", bearerToken)
+			report(fmt.Errorf("auth failure: (actual: %s)", bearerToken))
+			http.Error(w, "Forbidden.", http.StatusForbidden)
+			return
+		}
+		// Errors that arrive after the test has finished are expected,
+		// because the server then closes every connection.
+		if err != nil && parentCtx.Err() == nil {
+			report(fmt.Errorf("websockets error: %w", err))
 		}
 	})
 
 	// Create http server
-	httpServer := http.Server{
-		Handler: r,
-		Addr:    wsHost,
-		//WriteTimeout: 15 * time.Second,
-		//ReadTimeout:  15 * time.Second,
-	}
+	httpServer := httptest.NewServer(r)
 	defer httpServer.Close()
+	wsHost := strings.TrimPrefix(httpServer.URL, "http://")
 
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+
+	// done is closed when the subscriber has received enough messages.
+	done := make(chan struct{})
+	var doneOnce sync.Once
+
+	// Create subscription only websockets client
+	// Wait for single pub and 10 successful client pub messages
+	openClientPubCount := 0
+	newClientPubCount := 0
+	subClient := NewClientWithBearerToken(
+		wsHost,
+		subAuthToken,
+		isSecure,
+		wsPath,
+		id,
+	)
+	wg.Add(1)
 	go func() {
-		ctx, cancel := context.WithCancel(parentCtx)
-		defer cancel()
-
-		// Create subscription only websockets client
-		// Wait for single pub and 10 successful client pub messages
-		openClientPubCount := 0
-		newClientPubCount := 0
-		subClient := NewClientWithBearerToken(
-			wsHost,
-			subAuthToken,
-			isSecure,
-			wsPath,
-			id,
-		)
-		go func() {
-			err := subClient.Start(ctx, func(message []byte) (err error) {
-				switch string(message) {
-				case "abc":
-					openClientPubCount += 1
-				case "def":
-					newClientPubCount += 1
-				default:
-					t.Fatalf("message error: %s", string(message))
-				}
-				if openClientPubCount > 10 && newClientPubCount >= 10 {
-					httpServer.Close()
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("sub client start error: %s", err.Error())
+		defer wg.Done()
+		err := subClient.Start(ctx, func(message []byte) (err error) {
+			switch string(message) {
+			case "abc":
+				openClientPubCount += 1
+			case "def":
+				newClientPubCount += 1
+			default:
+				return fmt.Errorf("message error: %s", string(message))
 			}
-		}()
+			if openClientPubCount > 10 && newClientPubCount >= 10 {
+				doneOnce.Do(func() { close(done) })
+			}
+			return nil
+		})
+		if err != nil && ctx.Err() == nil {
+			report(fmt.Errorf("sub client start error: %w", err))
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 
 		// Send 1000 messages to the sub client - should not be broadcast
 		for i := 0; i < 1000; i++ {
 			err := subClient.WriteMessage(websocket.TextMessage, []byte("invalid"))
 			if err != nil {
-				t.Fatal(err)
+				report(err)
+				return
 			}
 		}
 
@@ -227,12 +243,14 @@ func TestClient(t *testing.T) {
 			wsPath,
 			id,
 		)
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			err := pubClient.Start(ctx, func(message []byte) (err error) {
 				return fmt.Errorf("message should not be received using a pub client: %s", string(message))
 			})
-			if err != nil {
-				t.Fatalf("pub client start error: %s", err.Error())
+			if err != nil && ctx.Err() == nil {
+				report(fmt.Errorf("pub client start error: %w", err))
 			}
 		}()
 		ticker := time.NewTicker(50 * time.Millisecond)
@@ -246,7 +264,10 @@ func TestClient(t *testing.T) {
 				// Send pub message with open client
 				err := pubClient.WriteMessage(websocket.TextMessage, []byte("abc"))
 				if err != nil {
-					t.Fatal(err)
+					if ctx.Err() == nil {
+						report(err)
+					}
+					return
 				}
 
 				// Send pub message with a new client
@@ -260,17 +281,29 @@ func TestClient(t *testing.T) {
 					[]byte("def"),
 				)
 				if err != nil {
-					t.Fatal(err)
+					if ctx.Err() == nil {
+						report(err)
+					}
+					return
 				}
 			}
 		}
 	}()
 
-	// Start http server
-	err := httpServer.ListenAndServe()
-	if err != nil {
-		if !strings.Contains(err.Error(), "http: Server closed") {
-			t.Fatal(err)
-		}
+	var failure error
+	select {
+	case <-done:
+	case failure = <-errCh:
+	case <-time.After(30 * time.Second):
+		failure = errors.New("the subscriber did not receive the messages within 30 seconds")
+	}
+
+	// Stop the clients and the server, and wait for every goroutine.
+	cancel()
+	parentCancel()
+	wg.Wait()
+
+	if failure != nil {
+		t.Fatal(failure)
 	}
 }
